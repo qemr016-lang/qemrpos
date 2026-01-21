@@ -5,6 +5,7 @@
 from __future__ import unicode_literals
 import json
 import frappe
+import copy
 from frappe.utils import nowdate, flt, cstr, getdate
 from frappe import _
 from erpnext.accounts.doctype.sales_invoice.sales_invoice import get_bank_cash_account
@@ -450,6 +451,14 @@ def get_sales_person_names():
     )
     return sales_persons
 
+@frappe.whitelist()
+def get_sales_partner_names():
+    sales_partners = frappe.get_list(
+        "Sales Partner",
+        fields=["name", "partner_name"],
+        limit_page_length=100000,
+    )
+    return sales_partners
 
 def add_taxes_from_tax_template(item, parent_doc):
     accounts_settings = frappe.get_cached_doc("Accounts Settings")
@@ -495,6 +504,7 @@ def update_invoice_from_order(data):
 @frappe.whitelist()
 def update_invoice(data):
     data = json.loads(data)
+
     if data.get("name"):
         invoice_doc = frappe.get_doc("Sales Invoice", data.get("name"))
         invoice_doc.update(data)
@@ -505,21 +515,41 @@ def update_invoice(data):
     invoice_doc.flags.ignore_permissions = True
     frappe.flags.ignore_account_permission = True
 
+    # Handle returns
     if invoice_doc.is_return and invoice_doc.return_against:
-        ref_doc = frappe.get_cached_doc(invoice_doc.doctype, invoice_doc.return_against)
+        ref_doc = frappe.get_doc("Sales Invoice", invoice_doc.return_against)
+
         if not ref_doc.update_stock:
             invoice_doc.update_stock = 0
+
         if len(invoice_doc.payments) == 0:
             invoice_doc.payments = ref_doc.payments
-        invoice_doc.paid_amount = (
-            invoice_doc.rounded_total or invoice_doc.grand_total or invoice_doc.total
-        )
-        for payment in invoice_doc.payments:
-            if payment.default:
-                payment.amount = invoice_doc.paid_amount
+
+        for return_item in invoice_doc.items:
+            match_found = False
+            for original_item in ref_doc.items:
+                if return_item.item_code == original_item.item_code:
+                    return_item.sales_invoice = ref_doc.name
+                    return_item.sales_invoice_item = original_item.name
+                    return_item.rate = original_item.rate
+                    return_item.uom = original_item.uom
+                    return_item.income_account = original_item.income_account
+                    return_item.cost_center = original_item.cost_center
+                    return_item.warehouse = original_item.warehouse
+                    match_found = True
+                    break
+            if not match_found:
+                frappe.throw(
+                    _("Row # {0}: Returned Item {1} does not exist in Sales Invoice {2}").format(
+                        return_item.idx, return_item.item_code, ref_doc.name
+                    )
+                )
+
+    # Validate zero-rated items
     allow_zero_rated_items = frappe.get_cached_value(
         "POS Profile", invoice_doc.pos_profile, "posa_allow_zero_rated_items"
     )
+
     for item in invoice_doc.items:
         if not item.rate or item.rate == 0:
             if allow_zero_rated_items:
@@ -531,8 +561,10 @@ def update_invoice(data):
                 )
         else:
             item.is_free_item = 0
+
         add_taxes_from_tax_template(item, invoice_doc)
 
+    # Tax inclusion flag
     if frappe.get_cached_value(
         "POS Profile", invoice_doc.pos_profile, "posa_tax_inclusive"
     ):
@@ -540,6 +572,7 @@ def update_invoice(data):
             for tax in invoice_doc.taxes:
                 tax.included_in_print_rate = 1
 
+    # Set posting time if backdated
     today_date = getdate()
     if (
         invoice_doc.get("posting_date")
@@ -547,8 +580,23 @@ def update_invoice(data):
     ):
         invoice_doc.set_posting_time = 1
 
+    # Enforce payment reset
+    if invoice_doc.is_return:
+        invoice_doc.paid_amount = 0.0
+        invoice_doc.write_off_amount = 0.0
+        for payment in invoice_doc.payments:
+            payment.amount = 0.0
+
+        # ✅ Show message (not throw) if no payment selected
+        has_payment = any(flt(p.amount) > 0 for p in invoice_doc.payments)
+        if not has_payment:
+            frappe.msgprint(_("Please select a Mode of Payment before submitting the document."))
+
     invoice_doc.save()
     return invoice_doc
+
+
+
 
 
 @frappe.whitelist()
@@ -1220,20 +1268,55 @@ def search_invoices_for_return(invoice_name, company):
             "is_return": 0,
         },
         fields=["name"],
-        limit_page_length=0,
         order_by="customer",
     )
+
     data = []
-    is_returned = frappe.get_all(
-        "Sales Invoice",
-        filters={"return_against": invoice_name, "docstatus": 1},
-        fields=["name"],
-        order_by="customer",
-    )
-    if len(is_returned):
-        return data
+
     for invoice in invoices_list:
-        data.append(frappe.get_doc("Sales Invoice", invoice["name"]))
+        original = frappe.get_doc("Sales Invoice", invoice["name"])
+
+        # Get all return invoices for this invoice
+        return_invoices = frappe.get_all(
+            "Sales Invoice",
+            filters={"return_against": original.name, "docstatus": 1},
+            fields=["name"]
+        )
+
+        # Build map: item_code -> total returned qty
+        returned_qty_map = {}
+        for ret in return_invoices:
+            ret_doc = frappe.get_doc("Sales Invoice", ret.name)
+            for item in ret_doc.items:
+                returned_qty_map[item.item_code] = returned_qty_map.get(item.item_code, 0) + abs(item.qty)
+
+        has_returnable_items = False
+        updated_items = []
+
+        for item in original.items:
+            returned_qty = returned_qty_map.get(item.item_code, 0)
+            remaining_qty = item.qty - returned_qty
+
+            # Copy item
+            new_item = copy.deepcopy(item)
+
+            if remaining_qty > 0:
+                # Mark item for return (negate qty & recalc amounts)
+                new_item.qty = -remaining_qty
+                new_item.stock_qty = -(item.stock_qty / item.qty) * remaining_qty if item.qty else 0
+                new_item.amount = -(item.amount / item.qty) * remaining_qty if item.qty else 0
+                has_returnable_items = True
+            else:
+                new_item.qty = 0
+                new_item.stock_qty = 0
+                new_item.amount = 0
+
+            updated_items.append(new_item)
+
+        if has_returnable_items:
+            original.set("items", updated_items)
+            data.append(original)
+
     return data
 
 
@@ -1809,9 +1892,26 @@ def delete_sales_invoice(sales_invoice):
 
 
 @frappe.whitelist()
-def get_sales_invoice_child_table(sales_invoice, sales_invoice_item):
+def get_sales_invoice_child_table(sales_invoice, sales_invoice_item=None):
     parent_doc = frappe.get_doc("Sales Invoice", sales_invoice)
-    child_doc = frappe.get_doc(
-        "Sales Invoice Item", {"parent": parent_doc.name, "name": sales_invoice_item}
-    )
-    return child_doc
+
+    if sales_invoice_item:
+        # fetch specific item row
+        return frappe.get_doc(
+            "Sales Invoice Item", {"parent": parent_doc.name, "name": sales_invoice_item}
+        )
+    else:
+        # fetch all child rows for that invoice
+        return frappe.get_all(
+            "Sales Invoice Item",
+            filters={"parent": parent_doc.name},
+            fields=["*"]
+        )
+
+# @frappe.whitelist()
+# def get_sales_invoice_child_table(sales_invoice, sales_invoice_item):
+#     parent_doc = frappe.get_doc("Sales Invoice", sales_invoice)
+#     child_doc = frappe.get_doc(
+#         "Sales Invoice Item", {"parent": parent_doc.name, "name": sales_invoice_item}
+#     )
+#     return child_doc
