@@ -1,105 +1,471 @@
-{% include "posawesome/posawesome/page/posapp/onscan.js" %}
-frappe.pages['posapp'].on_page_load = function (wrapper) {
+// Include onscan.js
+frappe.pages["posapp"].on_page_load = async function (wrapper) {
 	var page = frappe.ui.make_app_page({
 		parent: wrapper,
-		title: 'POS Awesome',
-		single_column: true
+		title: "POS Awesome",
+		single_column: true,
 	});
+	const pageRef = (wrapper && wrapper.page) || page;
+	const VERSION_ENDPOINT = "/assets/posawesome/dist/js/version.json";
+	const LOADER_URL = "/assets/posawesome/dist/js/loader.js";
+	const CSS_URL = "/assets/posawesome/dist/js/posawesome.css";
+	const OFFLINE_INDEX_URL = "/assets/posawesome/dist/js/offline/index.js";
+	const LOADER_SCRIPT_ID = "posa-loader-script";
+	const CSS_LINK_ID = "posa-posapp-css";
+	const BOOT_RETRY_KEY = "posa_boot_retry_once";
+	const BOOT_CACHE_RECOVERY_KEY = "posa_boot_cache_recovery_once";
+	let buildMetadataPromise = null;
+	const buildVersionedAssetUrl = (assetPath, version) =>
+		version
+			? `${assetPath}?v=${encodeURIComponent(version)}`
+			: assetPath;
+	const fetchBuildMetadata = async (forceRefresh = false) => {
+		if (forceRefresh) {
+			buildMetadataPromise = null;
+		}
+		if (buildMetadataPromise) {
+			return buildMetadataPromise;
+		}
+		buildMetadataPromise = (async () => {
+			try {
+				const response = await fetch(`${VERSION_ENDPOINT}?t=${Date.now()}`, {
+					cache: "no-store",
+				});
+				if (!response.ok) {
+					return null;
+				}
+				return await response.json();
+			} catch (error) {
+				console.warn("Unable to fetch POS build metadata", error);
+				return null;
+			}
+		})();
+		return buildMetadataPromise;
+	};
+	const extractBuildVersion = (payload) => {
+		const version = payload?.version || payload?.buildVersion;
+		return typeof version === "string" && version.trim().length
+			? version.trim()
+			: null;
+	};
+	const resolveBuildAssetUrl = (payload, assetKey, fallbackPath, version = null) => {
+		const resolvedPath = payload?.assets?.[assetKey];
+		if (typeof resolvedPath === "string" && resolvedPath.trim().length) {
+			return resolvedPath.trim();
+		}
+		return buildVersionedAssetUrl(fallbackPath, version);
+	};
+	const fetchBuildVersion = async () => {
+		try {
+			const payload = await fetchBuildMetadata();
+			return extractBuildVersion(payload);
+		} catch (error) {
+			console.warn("Unable to fetch POS build version", error);
+			return null;
+		}
+	};
+	const resetBundleLoadState = () => {
+		try {
+			delete window.__posawesomeBundlePromise;
+		} catch {
+			window.__posawesomeBundlePromise = undefined;
+		}
+	};
+	const ensureStylesheetLoaded = (version) => {
+		const requestedVersion = version || "";
+		const href = buildVersionedAssetUrl(CSS_URL, version);
+		const existingLink = document.getElementById(CSS_LINK_ID);
+		if (
+			existingLink &&
+			existingLink.getAttribute("data-build-version") === requestedVersion
+		) {
+			return;
+		}
 
-	this.page.$PosApp = new frappe.PosApp.posapp(this.page);
+		if (existingLink) {
+			existingLink.remove();
+		}
 
-	$('div.navbar-fixed-top').find('.container').css('padding', '0');
+		const link = document.createElement("link");
+		link.id = CSS_LINK_ID;
+		link.rel = "stylesheet";
+		link.href = href;
+		link.setAttribute("data-build-version", requestedVersion);
+		document.head.appendChild(link);
+	};
+	const loadLoaderScript = (version) =>
+		new Promise((resolve, reject) => {
+			const requestedVersion = version || "";
+			const bundleReady = !!(frappe.PosApp && frappe.PosApp.posapp);
+			const existingPromise =
+				window.__posawesomeBundlePromise &&
+				typeof window.__posawesomeBundlePromise.then === "function";
+			const existingScript = document.getElementById(LOADER_SCRIPT_ID);
+			const existingVersion = existingScript
+				? existingScript.getAttribute("data-build-version") || ""
+				: "";
 
-	$("head").append("<link href='/assets/posawesome/node_modules/vuetify/dist/vuetify.min.css' rel='stylesheet'>");
-	$("head").append("<link rel='stylesheet' href='https://cdn.jsdelivr.net/npm/@mdi/font@6.x/css/materialdesignicons.min.css'>");
-	$("head").append("<link rel='stylesheet' href='https://fonts.googleapis.com/css?family=Roboto:100,300,400,500,700,900' />");
+			if (
+				existingScript &&
+				existingVersion === requestedVersion &&
+				(bundleReady || existingPromise)
+			) {
+				resolve();
+				return;
+			}
+
+			if (existingScript) {
+				existingScript.remove();
+			}
+			resetBundleLoadState();
+
+			const script = document.createElement("script");
+			script.id = LOADER_SCRIPT_ID;
+			script.async = true;
+			script.src = buildVersionedAssetUrl(LOADER_URL, version);
+			script.setAttribute("data-build-version", requestedVersion);
+			script.onload = () => resolve();
+			script.onerror = () =>
+				reject(
+					new Error(
+						`Failed to load POS loader script (${requestedVersion || "unversioned"})`,
+					),
+				);
+			document.head.appendChild(script);
+		});
+	const ensurePosAssetsLoaded = async () => {
+		const buildMetadata = await fetchBuildMetadata();
+		const buildVersion = extractBuildVersion(buildMetadata);
+		ensureStylesheetLoaded(buildVersion);
+		await loadLoaderScript(buildVersion);
+
+		if (
+			window.__posawesomeBundlePromise &&
+			typeof window.__posawesomeBundlePromise.then === "function"
+		) {
+			await window.__posawesomeBundlePromise;
+		}
+	};
+	const detectBootFailureCode = (error) => {
+		const message =
+			(error && error.message ? String(error.message) : String(error || ""))
+				.toLowerCase()
+				.trim();
+
+		if (message.includes("timed out waiting for frappe.posapp.posapp")) {
+			return "posa_boot_timeout";
+		}
+		if (
+			message.includes("failed to fetch dynamically imported module") ||
+			message.includes("loading chunk") ||
+			message.includes("chunkloaderror") ||
+			(message.includes("requested module") &&
+				message.includes("does not provide an export named"))
+		) {
+			return "posa_bundle_load_failed";
+		}
+		if (message.includes("networkerror")) {
+			return "posa_network_error";
+		}
+		return "posa_boot_unknown";
+	};
+	const isAssetRecoveryFailure = (failureCode) =>
+		failureCode === "posa_boot_timeout" ||
+		failureCode === "posa_bundle_load_failed";
+
+	const clearBootstrapState = () => {
+		try {
+			window.sessionStorage.removeItem(BOOT_RETRY_KEY);
+			window.sessionStorage.removeItem(BOOT_CACHE_RECOVERY_KEY);
+		} catch (err) {
+			console.warn("Unable to clear boot recovery state", err);
+		}
+	};
+
+	const performAssetRecovery = async () => {
+		try {
+			if (
+				typeof navigator !== "undefined" &&
+				navigator.serviceWorker &&
+				typeof navigator.serviceWorker.getRegistrations === "function"
+			) {
+				const registrations = await navigator.serviceWorker.getRegistrations();
+				await Promise.all(
+					registrations.map(async (registration) => {
+						try {
+							registration.active?.postMessage({
+								type: "CLIENT_FORCE_UNREGISTER",
+							});
+						} catch (messageErr) {
+							console.warn("Failed to notify active service worker", messageErr);
+						}
+						try {
+							registration.waiting?.postMessage({
+								type: "CLIENT_FORCE_UNREGISTER",
+							});
+						} catch (messageErr) {
+							console.warn("Failed to notify waiting service worker", messageErr);
+						}
+						try {
+							registration.installing?.postMessage({
+								type: "CLIENT_FORCE_UNREGISTER",
+							});
+						} catch (messageErr) {
+							console.warn("Failed to notify installing service worker", messageErr);
+						}
+						await registration.unregister();
+					}),
+				);
+			}
+		} catch (err) {
+			console.warn("POS App recovery failed during service worker cleanup", err);
+		}
+
+		try {
+			if (typeof caches !== "undefined") {
+				const cacheKeys = await caches.keys();
+				await Promise.all(cacheKeys.map((key) => caches.delete(key)));
+			}
+		} catch (err) {
+			console.warn("POS App recovery failed during Cache API cleanup", err);
+		}
+
+		try {
+			window.localStorage.removeItem("posawesome_version");
+			window.localStorage.removeItem("posawesome_update_dismissed");
+			window.localStorage.removeItem("posawesome_update_last_check");
+			window.sessionStorage.removeItem("posawesome_update_snooze_until");
+		} catch (err) {
+			console.warn("POS App recovery failed during storage cleanup", err);
+		}
+	};
+
+	const waitForPosApp = (timeoutMs = 15000) => {
+		return new Promise((resolve, reject) => {
+			const startedAt = Date.now();
+			const interval = setInterval(() => {
+				if (frappe.PosApp && frappe.PosApp.posapp) {
+					clearInterval(interval);
+					resolve();
+					return;
+				}
+
+				if (Date.now() - startedAt >= timeoutMs) {
+					clearInterval(interval);
+					reject(new Error("Timed out waiting for frappe.PosApp.posapp"));
+				}
+			}, 100);
+		});
+	};
+
+	const handleBootstrapFailure = async (error) => {
+		const failureCode = detectBootFailureCode(error);
+		const failureDetail =
+			error && error.message ? String(error.message) : String(error || "");
+		console.error("POS App bootstrap failed", {
+			failureCode,
+			failureDetail,
+			error,
+			pathname: window.location.pathname,
+			search: window.location.search,
+		});
+		let alreadyRetried = false;
+		try {
+			alreadyRetried = window.sessionStorage.getItem(BOOT_RETRY_KEY) === "1";
+		} catch (err) {
+			console.warn("Unable to read boot retry state", err);
+		}
+		let alreadyRecovered = false;
+		try {
+			alreadyRecovered =
+				window.sessionStorage.getItem(BOOT_CACHE_RECOVERY_KEY) === "1";
+		} catch (err) {
+			console.warn("Unable to read boot recovery state", err);
+		}
+
+		if (!alreadyRetried) {
+			try {
+				window.sessionStorage.setItem(BOOT_RETRY_KEY, "1");
+			} catch (err) {
+				console.warn("Unable to persist boot retry state", err);
+			}
+			window.location.replace(`/app/posapp?_posa_boot_retry=${Date.now()}`);
+			return;
+		}
+
+		if (isAssetRecoveryFailure(failureCode) && !alreadyRecovered) {
+			try {
+				window.sessionStorage.setItem(BOOT_CACHE_RECOVERY_KEY, "1");
+			} catch (err) {
+				console.warn("Unable to persist boot recovery state", err);
+			}
+			await performAssetRecovery();
+			window.location.replace(`/app/posapp?_posa_asset_recovery=${Date.now()}`);
+			return;
+		}
+
+		clearBootstrapState();
+
+		frappe.msgprint({
+			title: "POS Awesome",
+			indicator: "red",
+			message:
+				`POS app failed to start (${failureCode}). Automatic cache recovery was attempted. If the problem persists, reload /app/posapp or use the in-app cache clear shortcut.`,
+		});
+	};
+
+	try {
+		await ensurePosAssetsLoaded();
+		await waitForPosApp();
+	} catch (error) {
+		await handleBootstrapFailure(error);
+		return;
+	}
+
+	clearBootstrapState();
+
+	if (!pageRef.$PosApp) {
+		pageRef.$PosApp = new frappe.PosApp.posapp(pageRef);
+	}
+
+	$("div.navbar-fixed-top").find(".container").css("padding", "0");
+
+	$("head").append(
+		"<link href='/assets/posawesome/node_modules/vuetify/dist/vuetify.min.css' rel='stylesheet'>",
+	);
+
+	if (
+		pageRef._posaTaxInclusiveHandler &&
+		frappe.realtime &&
+		typeof frappe.realtime.off === "function"
+	) {
+		frappe.realtime.off("pos_profile_registered", pageRef._posaTaxInclusiveHandler);
+	}
+
+	// Listen for POS Profile registration
+	pageRef._posaTaxInclusiveHandler = () => {
+		const update_totals_based_on_tax_inclusive = () => {
+			console.log("Updating totals based on tax inclusive settings");
+			const posProfile = pageRef.$PosApp && pageRef.$PosApp.pos_profile;
+
+			if (!posProfile) {
+				console.error("POS Profile is not set.");
+				return;
+			}
+
+			const cacheKey = "posa_tax_inclusive";
+			const cachedValue = localStorage.getItem(cacheKey);
+
+			const applySetting = (taxInclusive) => {
+				const totalAmountField = document.getElementById("input-v-25");
+				const grandTotalField = document.getElementById("input-v-29");
+
+				if (totalAmountField && grandTotalField) {
+					if (taxInclusive) {
+						totalAmountField.value = grandTotalField.value;
+						console.log("Total amount copied from grand total:", grandTotalField.value);
+					} else {
+						totalAmountField.value = "";
+						console.log("Total amount cleared because checkbox is unchecked.");
+					}
+				} else {
+					console.error("Could not find total amount or grand total field by ID.");
+				}
+			};
+
+			const fetchAndCache = () => {
+				frappe.call({
+					method: "posawesome.posawesome.api.utilities.get_pos_profile_tax_inclusive",
+					args: {
+						pos_profile: posProfile,
+					},
+					callback: function (response) {
+						if (response.message !== undefined) {
+							const posa_tax_inclusive = response.message;
+							try {
+								localStorage.setItem(cacheKey, JSON.stringify(posa_tax_inclusive));
+							} catch (err) {
+								console.warn("Failed to cache tax inclusive setting", err);
+							}
+							applySetting(posa_tax_inclusive);
+							fetchBuildMetadata()
+								.then((payload) =>
+									import(
+										resolveBuildAssetUrl(
+											payload,
+											"offlineIndex",
+											OFFLINE_INDEX_URL,
+										),
+									),
+								)
+								.then((m) => {
+									if (m && m.setTaxInclusiveSetting) {
+										m.setTaxInclusiveSetting(posa_tax_inclusive);
+									}
+								})
+								.catch(() => {});
+						} else {
+							console.error("Error fetching POS Profile or POS Profile not found.");
+						}
+					},
+				});
+			};
+
+			if (navigator.onLine) {
+				fetchAndCache();
+				return;
+			}
+
+			if (cachedValue !== null) {
+				try {
+					const val = JSON.parse(cachedValue);
+					applySetting(val);
+					fetchBuildMetadata()
+						.then((payload) =>
+							import(
+								resolveBuildAssetUrl(
+									payload,
+									"offlineIndex",
+									OFFLINE_INDEX_URL,
+								),
+							),
+						)
+						.then((m) => {
+							if (m && m.setTaxInclusiveSetting) {
+								m.setTaxInclusiveSetting(val);
+							}
+						})
+						.catch(() => {});
+				} catch (e) {
+					console.warn("Failed to parse cached tax inclusive value", e);
+				}
+				return;
+			}
+
+			fetchAndCache();
+		};
+
+		update_totals_based_on_tax_inclusive();
+	};
+	frappe.realtime.on("pos_profile_registered", pageRef._posaTaxInclusiveHandler);
 };
 
-//Only if PT as we are not being able to load from pt.csv
-if (frappe.boot.lang == "pt") {
-	$.extend(
-		frappe._messages, {
-		"Type": "Tipo",
-		"is Offer": "é Oferta",
-		"Total Qty": "Qtd Total",
-		"Customer": "Cliente",
-		"Items Group": "Grupo de Itens",
-		"Search Items": "Procurar Itens",
-		"Additional Discount": "Desconto Adicional",
-		"Items Discounts": "Descontos de Itens",
-		"HOLD": "EM PAUSA",
-		"Hold": "Em Pausa",
-		"RETURN": "DEVOLUÇÃO",
-		"Return": "Devolução",
-		"CANCEL": "CANCELAR",
-		"NEW": "NOVO",
-		"PAY": "PAGAR",
-		"Order": "Ordem",
-		"Available QTY": "QTD Disponivel",
-		"QTY": "QTD",
-		"Discount Percentage": "Percentagem de Desconto",
-		"Price list Rate": "Taxa de Lista de Preço",
-		"Group": "Grupo",
-		"Stock QTY": "QTD de Stock",
-		"Stock UOM": "UDM de Stock",
-		"Card": "Cartão",
-		"Offers": "Ofertas",
-		"Applied": "Aplicadas",
-		"There is no Customer !": "Não tem Cliente !",
-		"There is no Items !": "Não tem Itens !",
-		"The existing quantity of item {0} is not enough": "A quantidade existente do item {0} não é suficiente",
-		"Maximum discount for Item {0} is {1}%": "Desconto Maximo para o Item {0} é {1}%",
-		"Selected serial numbers of item {0} is incorrect": "Numeros de serie selecionado do item {0} é incorrecto",
-		"The existing batch quantity of item {0} is not enough": "A quantidade existente do lote para o item {0} não é suficiente",
-		"The discount should not be higher than {0}%": "O desconto não deve ser maior que {0}%",
-		"Return Invoice Total Not Correct": "Total da Devolução da Factura não está Correcto",
-		"Return Invoice Total should not be higher than {0}": "Total da Devolução da Factura não deve maior que {0}",
-		"The item {0} cannot be returned because it is not in the invoice {1}": "O item {0} não pode ser devolvido porque não está na factura {1}",
-		"The QTY of the item {0} cannot be greater than {1}": "A QTD do item {0} não pode ser maior que {1}",
-		"Selected Serial No QTY is {0} it should be {1}": "A QTD selecionada do Num. de Serie é {0} deveria ser {1}",
-		"Loyalty Point Offer Applied": "Oferta de Pontos de Lealdade Aplicada",
-		"Loyalty Points": "Pontos de Lealdade",
-		"Paid Amount": "Valor Pago",
-		"To Be Paid": "A ser Pago",
-		"Cash": "Numerário",
-		"Tax and Charges": "Taxas e Impostos",
-		"Discount Amount": "Valor de Desconto",
-		"Total Amount": "Valor Total",
-		"Totoal Amount": "Valor Total",
-		"Grand Amount": "Total Geral",
-		"Back": "Voltar",
-		"Submit Payments": "Submeter Pagamentos",
-		"Give Item": "Entregar Item",
-		"New Offer Available": "Nova Oferta Disponivel",
-		"POS Offers": "Ofertas POS",
-		"Customer contact created successfully.": "Contacto de Cliente criado com sucesso.",
-		"Customer Address created successfully.": "Endereço de Cliente criado com sucesso.",
-		"Customer contact updated successfully.": "Contacto de Cliente actualizacdo com sucesso.",
-		"Offer": "Oferta",
-		"Apply On": "Aplicar Em",
-		"Offer Applied": "Oferta Aplicada",
-		"Opening Amount": "Valor de Abertura",
-		"Closing Amount": "Valor de Fecho",
-		"Expected Amount": "Valor Esperado",
-		"Difference": "Diferença",
-		"Close": "Fechar",
-		"Submit": "Submeter",
-		"Closing POS Shift": "Fechando Turno do POS",
-		"Select Hold Invoice": "Selecionar Factura em Pausa",
-		"Customer Info": "Info do Cliente",
-		"Add New Address": "Adicionar Novo Endereço",
-		"New Customer": "Novo Cliente",
-		"Create POS Opening Shift": "Criar Turno de Abertura POS",
-		"Select Return Invoice": "Selecione a Factura para Devolução",
-		"Close Shift": "Fechar Turno",
-		"Pages": "Paginas",
-		"Customer not found": "Cliente não encontrado",
-		"Customer Name": "Nome do Cliente",
-		"Batch No Available QTY": "QTD Disponivel para o Lote",
-		"Batch No Expiry Date": "Data de Expiração do Lote",
-		"Batch No": "Num. do Lote",
-		"Use Customer Credit": "Usar Crédito Cliente",
-		"Is Credit Sale": "É Venda a Crédito",
-		"Due Date": "Data de Expiração",
-	});
-}
+frappe.pages["posapp"].on_page_unload = function (wrapper) {
+	if (
+		wrapper &&
+		wrapper.page &&
+		wrapper.page._posaTaxInclusiveHandler &&
+		frappe.realtime &&
+		typeof frappe.realtime.off === "function"
+	) {
+		frappe.realtime.off("pos_profile_registered", wrapper.page._posaTaxInclusiveHandler);
+		wrapper.page._posaTaxInclusiveHandler = null;
+	}
+
+	// Only unmount if this specific page's app instance exists
+	// This prevents interference when navigating outside POS
+	if (wrapper && wrapper.page && wrapper.page.$PosApp && typeof wrapper.page.$PosApp.unmount === "function") {
+		wrapper.page.$PosApp.unmount();
+		wrapper.page.$PosApp = null;
+	}
+};
